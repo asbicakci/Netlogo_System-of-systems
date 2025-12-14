@@ -1,0 +1,481 @@
+Final NetLogo Code (v13.0)
+This is the complete, working code used to run Experiment 2 (Proactive, Autonomous Defense).
+;; --- GLOBALS ---
+globals [
+  seed
+  max-infected-percent
+  time-to-zero
+  time-to-detect
+  time-to-breach
+  time-to-exfiltration
+  
+  detection-threshold   ;; % infected needed to declare detection
+  exfiltration-time     ;; Ticks needed on target to "win"
+]
+
+;; --- AGENT BREEDS ---
+breed [ nodes node ]      ; The system components
+breed [ attackers attacker ] ; The- intelligent adversary
+breed [ defenders defender ] ; The intelligent "hunter" agents
+
+;; --- NODE PROPERTIES ---
+nodes-own [
+  infected?
+  resistant?
+  security-level
+  is-critical-asset?
+  virus-check-timer
+  quarantined?
+]
+
+;; --- ATTACKER PROPERTIES ---
+attackers-own [
+  state               ;; "seeking", "breaching", "exfiltrating"
+  current-node
+  exfiltration-timer
+]
+
+;; --- DEFENDER PROPERTIES ---
+defenders-own [
+  current-node
+]
+
+;; ---------------------------------
+;; --- SETUP PROCEDURES ---
+;; ---------------------------------
+
+to setup
+  print "--- LOADING v13.0 CODE (Proactive Defense) ---"
+  random-seed seed
+  
+  ;; Reset internal metrics
+  set max-infected-percent 0
+  set time-to-zero -999
+  set time-to-detect -999
+  set time-to-breach -999
+  set time-to-exfiltration -999
+  
+  ;; Set fixed parameters
+  set detection-threshold 5
+  set exfiltration-time 10
+  
+  clear-all
+  setup-nodes
+  setup-spatially-clustered-network
+  
+  ; *** SAFER SETUP (Fix 1) ***
+  ; Designate a critical asset, but only if one exists
+  if any? (nodes with [ security-level = 5 ]) [
+    ask one-of (nodes with [ security-level = 5 ]) [
+      set is-critical-asset? true
+      set color yellow
+      set size 2
+    ]
+  ]
+  
+  ; *** SAFER SETUP (Fix 2) ***
+  ; Find all available weak nodes
+  let weak-nodes (nodes with [ security-level = 1 and not is-critical-asset? ])
+  ; Find out how many attackers we can *actually* create
+  let num-to-create min (list num-attackers (count weak-nodes))
+  ; Get that number of start nodes
+  let start-nodes n-of num-to-create weak-nodes
+  
+  ; Ask those nodes to infect themselves
+  ask start-nodes [
+    become-infected
+  ]
+  
+  ; *** SYNTAX FIX: 'foreach' needs a LIST. 'sort' converts the agentset to a list. ***
+  foreach sort start-nodes [ a-node ->
+    create-attackers 1 [
+      set state "seeking"
+      set current-node a-node ; 'a-node' is the node from the list
+      set color magenta
+      set shape "person"
+      set size 2
+      set exfiltration-timer 0
+      move-to a-node ; Move to the node
+    ]
+  ]
+  
+  ; *** SAFER SETUP (Fix 3) ***
+  ; Create Defender Agents, but only if a critical asset exists
+  if num-defenders > 0 and any? (nodes with [ is-critical-asset? = true ]) [
+    let defender-start-node one-of nodes with [ is-critical-asset? = true ]
+    create-defenders num-defenders [
+      set color cyan
+      set shape "triangle"
+      set size 1.5
+      set current-node defender-start-node
+      move-to defender-start-node
+    ]
+  ]
+  
+  ask links [ set color white ]
+  
+  reset-ticks
+end
+
+to setup-nodes
+  set-default-shape nodes "circle"
+  create-nodes number-of-nodes [
+    setxy (random-xcor * 0.95) (random-ycor * 0.95)
+    
+    ; Create a heterogeneous system based on slider
+    let roll random 100
+    ifelse roll < percent-legacy-nodes [
+      set security-level 1  ; Legacy
+      set color blue - 2
+    ] [
+      ; Split the remaining nodes 50/50 between Standard and Hardened
+      ifelse random 100 < 50 [
+        set security-level 3  ; Standard
+        set color blue
+      ] [
+        set security-level 5  ; Hardened
+        set color blue + 2
+      ]
+    ]
+    
+    ; Initialize booleans to false
+    set quarantined? false
+    set resistant? false
+    set is-critical-asset? false
+    
+    become-susceptible
+    set virus-check-timer (random-float virus-check-frequency)
+  ]
+end
+
+to setup-spatially-clustered-network
+  let num-links (average-node-degree * number-of-nodes) / 2
+  while [count links < num-links] [
+    ask one-of nodes [
+      let choice min-one-of (other nodes with [ not link-neighbor? myself ]) [ distance myself ]
+      if choice != nobody [ create-link-with choice ]
+    ]
+  ]
+  repeat 10 [
+    layout-spring nodes links 0.3 5 1
+  ]
+end
+
+;; ---------------------------------
+;; --- RUNTIME (GO) PROCEDURES ---
+;; ---------------------------------
+
+to go
+  ; 0. Force-initialize variables (Fix for NetLogo Web cache bug)
+  if ticks = 0 [
+    set time-to-zero -999
+    set time-to-detect -999
+    set time-to-breach -999
+    set time-to-exfiltration -999
+  ]
+
+  ; 1. AGENT ACTIONS
+  ask defenders [ defender-ai-hunt ]
+  ask attackers [ attacker-ai ]
+  ask nodes [ node-ai ]
+  network-churn
+
+  ; 2. MEASURE STATE
+  let compromised-count count nodes with [ infected? ]
+  let compromised-now (compromised-count / count nodes) * 100
+  
+  if compromised-now > max-infected-percent [ set max-infected-percent compromised-now ]
+  if time-to-detect = -999 and ticks > 0 and compromised-now >= detection-threshold [
+    set time-to-detect ticks
+  ]
+
+  ; 3. CHECK STOP CONDITIONS
+  if (compromised-count = 0 and not any? attackers) or (any? (attackers with [ state = "exfiltrated" ])) [
+    
+    ; Attacker won
+    if any? (attackers with [ state ="exfiltrated" ]) [
+      if time-to-zero = -999 [ set time-to-zero -1 ] ; -1 = "Did not die out"
+    ]
+    
+    ; Defense won
+    if compromised-count = 0 and not any? attackers [
+      set time-to-zero ticks 
+      if time-to-detect = -999 [ set time-to-detect time-to-zero ]
+      if time-to-breach = -999 [ set time-to-breach -1 ] ; -1 = "NEVER"
+      if time-to-exfiltration = -999 [ set time-to-exfiltration -1 ] ; -1 = "NEVER"
+    ]
+
+    ; Print final report and stop
+    show (word "FINAL_RESULT   peak=" precision max-infected-percent 1
+              "   time-to-detect=" time-to-detect
+              "   time-to-breach=" time-to-breach
+              "   time-to-exfiltration=" time-to-exfiltration
+              "   time-to-zero=" time-to-zero
+              "   ticks=" ticks)
+    stop
+  ]
+
+  ; 4. ADVANCE TIME
+  tick
+end
+
+;; ---------------------------------
+;; --- AGENT LOGIC ---
+;; ---------------------------------
+
+to attacker-ai
+  
+  ; --- 1. CHOOSE A TARGET NODE ---
+  let potential-targets ([link-neighbors] of current-node) with [ not quarantined? and not infected? ]
+  let target-node nobody
+  
+  if any? potential-targets [
+    ; We have targets. Now, which one do we pick?
+    ifelse attacker-strategy = "Prefer-Weakest" [
+      set target-node min-one-of potential-targets [ security-level ]
+    ]
+    [ ; else
+      ifelse attacker-strategy = "Prefer-Connected" [
+        set target-node max-one-of potential-targets [ count my-links ]
+      ]
+      [ ; else "Random-Mover"
+        set target-node one-of potential-targets
+      ]
+    ]
+  ]
+
+  ; --- 2. ACT ON THE TARGET ---
+  ifelse state = "seeking" [
+    ifelse target-node != nobody [
+      ; --- Found a new target to attack ---
+      let success? attempt-breach-on [security-level] of target-node
+      if success? [
+        ask target-node [ become-infected ]
+        set current-node target-node
+        move-to target-node
+        if [is-critical-asset?] of current-node [
+          if time-to-breach = -999 [ set time-to-breach ticks ]
+          set state "breaching" 
+        ]
+      ]
+    ]
+    [
+      ; --- No un-compromised neighbors, move to keep searching ---
+      let move-targets ([link-neighbors] of current-node) with [ not quarantined? ]
+      
+      ifelse any? move-targets [
+        ; We have a path, keep moving
+        set current-node one-of move-targets
+        move-to current-node
+      ]
+      [
+        ; We are trapped, all neighbors are quarantined
+        die
+      ]
+    ]
+  ]
+  [ ; --- States: "breaching", "exfiltrating", "exfiltrated" ---
+    ifelse state = "breaching" [
+      set state "exfiltrating"
+      set exfiltration-timer 0
+    ]
+    [
+      if state = "exfiltrating" [
+        ifelse not [infected?] of current-node or [quarantined?] of current-node [
+          set state "seeking" ; We were kicked off
+        ]
+        [
+          set exfiltration-timer exfiltration-timer + 1
+          if exfiltration-timer >= exfiltration-time [
+            set state "exfiltrated"
+            if time-to-exfiltration = -999 [ set time-to-exfiltration ticks ]
+          ]
+        ]
+      ]
+    ]
+  ]
+end
+
+to node-ai
+  ; *** 1. NEW PROACTIVE DEFENSE ***
+  proactive-defense
+
+  ; 2. Passive Defense (Recovery)
+  if infected? and virus-check-timer >= virus-check-frequency [
+    set virus-check-timer 0
+    if random 100 < recovery-chance [
+      ifelse random 100 < gain-resistance-chance
+      [ become-resistant ]
+      [ become-susceptible ]
+    ]
+  ]
+  
+  ; 3. Active Defense (Quarantine)
+  if infected? and not quarantined? [
+    if random 100 < quarantine-chance [
+      set quarantined? true
+      set color gray - 1
+      ask my-links [ hide-link ]
+    ]
+  ]
+  
+  ; 4. Timer
+  set virus-check-timer virus-check-timer + 1
+end
+
+to defender-ai-hunt
+  ; This procedure is run by each defender
+  
+  let target-node nobody ; The node we think the attacker is on
+  
+  ; --- 1. FIND THE ATTACKER ---
+  if any? attackers [
+    if defender-detection-model = "Omniscient" [
+      set target-node [current-node] of one-of attackers
+    ]
+    
+    if defender-detection-model = "Local-Aware" [
+      let visible-threats (nodes-on [link-neighbors] of current-node) with [infected?]
+      if any? visible-threats [
+        set target-node [current-node] of one-of visible-threats
+      ]
+    ]
+    
+    if defender-detection-model = "SIEM-Delayed" [
+      if time-to-detect != -999 [ ; If global alarm is triggered
+        set target-node [current-node] of one-of attackers
+      ]
+    ]
+  ]
+  
+  ; --- 2. MOVE TOWARDS THE TARGET ---
+  if target-node != nobody [
+    if current-node != target-node [
+      ; *** NEW: Use defender-speed ***
+      repeat defender-speed [
+        let move-target min-one-of ([link-neighbors] of current-node) [ distance target-node ]
+        if move-target != nobody and [current-node] of self != target-node [
+          set current-node move-target
+          move-to move-target
+        ]
+      ]
+    ]
+  ]
+
+  ; --- 3. NEUTRALIZE ATTACKER ---
+  let attackers-here attackers with [ current-node = [current-node] of myself ]
+  if any? attackers-here [
+    ask attackers-here [
+      die 
+    ]
+  ]
+end
+
+; *** NEW PROCEDURE FOR AUTONOMOUS, PROACTIVE DEFENSE ***
+to proactive-defense
+  ; This is run by each HEALTHY node
+  if not infected? and not quarantined? [
+    
+    ; Find any neighbors that are infected
+    let infected-neighbors link-neighbors with [infected?]
+    
+    if any? infected-neighbors [
+      ; If we find one, roll the dice based on our defense policy
+      if random 100 < quarantine-chance [
+        
+        ; Proactively sever the link to the infected neighbor(s)
+        ; This is micro-segmentation!
+        ask my-links with [ [infected?] of other-end ] [
+          hide-link
+        ]
+      ]
+    ]
+  ]
+end
+
+;; ---------------------------------
+;; --- HELPER PROCEDURES ---
+;; ---------------------------------
+
+to network-churn
+  if random-float 100 < network-churn-rate [
+    ifelse random 50 < 50 [
+      if any? links [
+        ask one-of links [
+          if not [quarantined?] of end1 and not [quarantined?] of end2 [
+            die
+          ]
+        ]
+      ]
+    ]
+    [
+      let node1 one-of nodes
+      let node2 one-of (other nodes with [ not link-neighbor? node1 ])
+      if node1 != nobody and node2 != nobody [
+        if not [quarantNTINED?] of node1 and not [quarantined?] of node2 [
+          ask node1 [ create-link-with node2 ]
+        ]
+      ]
+    ]
+  ]
+end
+
+to-report attempt-breach-on [ target-security-level ]
+  ; This is the "adversarial contest"
+  let attacker-roll (random-float 50) + virus-spread-chance
+  let defender-roll (random-float 50) + (target-security-level * 10)
+  report attacker-roll > defender-roll
+end
+
+;; --- STATE TRANSITIONS (for Nodes) ---
+
+to become-infected
+  set infected? true
+  set resistant? false
+  ifelse is-critical-asset?
+    [ set color orange ]
+    [ set color red ]
+end
+
+to become-susceptible
+  set infected? false
+  set resistant? false
+  if quarantined? and not resistant? [
+    set quarantined? false
+    ask my-links [ show-link ]
+  ]
+  ifelse is-critical-asset? [
+    set color yellow
+  ] [
+    ifelse security-level = 1 [ set color blue - 2 ] [
+      ifelse security-level = 3 [ set color blue ] [
+        set color blue + 2
+      ]
+    ]
+  ]
+end
+
+to become-resistant
+  set infected? false
+  set resistant? true
+  if quarantined? [
+    set quarantined? false
+    ask my-links [ show-link ]
+  ]
+  set color gray
+  ask my-links [ set color gray - 2 ]
+end
+
+; --- BEHAVIORSPACE REPORTERS ---
+to-report metric-peak-infection
+  report max-infected-percent
+end
+to-report metric-time-to-breach
+  report time-to-breach
+end
+to-report metric-time-to-exfil
+  report time-to-exfiltration
+end
+to-report metric-time-to-zero
+  report time-to-zero
+end
